@@ -570,7 +570,7 @@ func buttonUp(_ d: Device, _ cid: UInt16) {
     let t = config.gestureThreshold
     if verbose { log("gesture dx=\(d.gx) dy=\(d.gy)") }
     if abs(d.gx) < t && abs(d.gy) < t { perform(config.buttons[CID_GESTURE] ?? .missionControl) }
-    else if abs(d.gx) > abs(d.gy)     { perform(d.gx > 0 ? .nextSpace : .prevSpace) }
+    else if abs(d.gx) > abs(d.gy)     { perform(d.gx > 0 ? .prevSpace : .nextSpace) }
     else                              { perform(d.gy < 0 ? .missionControl : .appExpose) }
 }
 
