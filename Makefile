@@ -39,6 +39,7 @@ install: app
 	mkdir -p $(HOME)/Applications $(HOME)/Library/LaunchAgents $(HOME)/Library/Logs
 	rm -rf $(INSTALLED_BUNDLE)
 	ditto $(BUNDLE) $(INSTALLED_BUNDLE)
+	rm -rf $(BUNDLE)
 	sed "s|__HOME__|$(HOME)|g" $(LABEL).plist > $(LAUNCH_AGENT)
 	launchctl bootstrap gui/$$(id -u) $(LAUNCH_AGENT)
 
