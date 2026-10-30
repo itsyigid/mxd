@@ -1,4 +1,4 @@
-SIGN_ID ?= -
+SIGN_ID ?= mxd
 ICTOOL ?= /Applications/Icon Composer.app/Contents/Executables/ictool
 LABEL = dev.yigid.mxd
 BUILD_DIR = build
