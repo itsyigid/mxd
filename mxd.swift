@@ -19,6 +19,21 @@ enum Action {
 
 let CID_BACK: UInt16 = 0x0053, CID_FWD: UInt16 = 0x0056, CID_GESTURE: UInt16 = 0x00C3
 
+enum ClassifierKind: String { case legacy, v2 }
+
+struct GestureParams {
+    var classifier = ClassifierKind.legacy
+    var log = false
+    var clickRadiusMM = 4.0
+    var swipeMM = 8.0
+    var lockRatio = 1.7
+    var clickMaxMs = 400.0
+    var settleMs = 25.0
+    var settleAfterMoveMs = 80.0
+    var moveRecentMs = 150.0
+    var earlyFire = true
+}
+
 struct Config {
     var buttons: [UInt16: Action] = [
         CID_GESTURE: .missionControl,
@@ -27,6 +42,7 @@ struct Config {
     ]
     var gestureSwipes = true
     var gestureThreshold = 60
+    var gesture = GestureParams()
 
     var dpi: Int? = 1000
     var smartShiftThreshold: UInt8? = 20
@@ -52,19 +68,62 @@ struct Config {
     var ignoredApps = ["NVIDIA GeForce Now", "GeForce NOW"]
 }
 let probeOnly = CommandLine.arguments.contains("--probe")
+let recordMode = CommandLine.arguments.contains("--record")
+let labelMode = CommandLine.arguments.contains("--label")
 let verbose = CommandLine.arguments.contains("-v")
+let recordReps: Int = {
+    let a = CommandLine.arguments
+    guard let i = a.firstIndex(of: "--reps"), i + 1 < a.count, let n = Int(a[i + 1]), n > 0 else { return 10 }
+    return n
+}()
 
 func log(_ s: String) { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) }
+
+func configNumber(_ v: Any) -> Double? {
+    guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+    return n.doubleValue
+}
+func configBool(_ v: Any) -> Bool? {
+    guard let n = v as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+    return n.boolValue
+}
+
+func parseGesture(_ g: [String: Any], into p: inout GestureParams) {
+    let numeric: [(String, WritableKeyPath<GestureParams, Double>, Double)] = [
+        ("clickRadiusMM", \.clickRadiusMM, 0), ("swipeMM", \.swipeMM, 0), ("lockRatio", \.lockRatio, 1),
+        ("clickMaxMs", \.clickMaxMs, 0), ("settleMs", \.settleMs, 0),
+        ("settleAfterMoveMs", \.settleAfterMoveMs, 0), ("moveRecentMs", \.moveRecentMs, 0),
+    ]
+    for (k, v) in g.sorted(by: { $0.key < $1.key }) {
+        if let entry = numeric.first(where: { $0.0 == k }) {
+            if let x = configNumber(v), x >= entry.2 { p[keyPath: entry.1] = x }
+            else { log("config: gesture.\(k) must be a number >= \(entry.2), keeping \(p[keyPath: entry.1])") }
+            continue
+        }
+        switch k {
+        case "classifier":
+            if let s = v as? String, let kind = ClassifierKind(rawValue: s) { p.classifier = kind }
+            else { log("config: gesture.classifier must be \"legacy\" or \"v2\", keeping \(p.classifier.rawValue)") }
+        case "log":
+            if let b = configBool(v) { p.log = b } else { log("config: gesture.log must be true or false, keeping \(p.log)") }
+        case "earlyFire":
+            if let b = configBool(v) { p.earlyFire = b } else { log("config: gesture.earlyFire must be true or false, keeping \(p.earlyFire)") }
+        default:
+            log("config: unknown key gesture.\(k), ignored")
+        }
+    }
+}
 
 func loadConfig(path: String) -> Config {
     var c = Config()
     let fm = FileManager.default
     var isDir: ObjCBool = false
     guard fm.fileExists(atPath: path, isDirectory: &isDir) else {
-        if probeOnly { return c }
+        if probeOnly || labelMode { return c }
         do {
             try fm.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            let json: [String: Any] = ["glideIntensity": c.glideIntensity, "ignoredApps": c.ignoredApps]
+            let json: [String: Any] = ["glideIntensity": c.glideIntensity, "ignoredApps": c.ignoredApps,
+                                       "gesture": ["classifier": c.gesture.classifier.rawValue]]
             try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
                 .write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
             log("config: wrote defaults to \(path)")
@@ -84,9 +143,17 @@ func loadConfig(path: String) -> Config {
         if let a = v as? [String] { c.ignoredApps = a }
         else { log("config: ignoredApps must be an array of strings, keeping defaults") }
     }
+    if let v = obj["gesture"] {
+        if let g = v as? [String: Any] { parseGesture(g, into: &c.gesture) }
+        else { log("config: gesture must be an object, keeping defaults") }
+    }
     return c
 }
-let config = loadConfig(path: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/mxd").path)
+let homeDir = FileManager.default.homeDirectoryForCurrentUser
+let config = loadConfig(path: homeDir.appendingPathComponent(".config/mxd").path)
+let gestureLogPath = homeDir.appendingPathComponent("Library/Logs/mxd-gestures.jsonl").path
+let gestureLabelPath = homeDir.appendingPathComponent("Library/Logs/mxd-gesture-labels.jsonl").path
+let recorder: Recorder? = recordMode ? Recorder(reps: recordReps) : nil
 
 func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined(separator: " ") }
 
@@ -116,7 +183,8 @@ func otherMouseButton(_ n: Int) {
 }
 
 func perform(_ a: Action) {
-    if verbose { log("action: \(a)") }
+    if verbose { log("action: \(a)\(recordMode ? " (dry run)" : "")") }
+    if recordMode { return }
     switch a {
     case .missionControl:
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Mission Control.app"))
@@ -307,7 +375,9 @@ final class Device {
     var inbox: [[UInt8]] = []
     let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
     var pressed: Set<UInt16> = []
-    var gestureDown = false, gestureFired = false, gx = 0, gy = 0
+    var episode: Episode?
+    var gestureFired = false
+    var dpi = config.dpi ?? 1000
     var busy = false
     var diverted: [UInt16] = []
     var divertsApplied = false
@@ -433,14 +503,19 @@ func configure(_ d: Device) {
         let ok = request(d, feat: fi, fn: 3, [0, UInt8(dpi >> 8), UInt8(dpi & 0xFF)]) != nil
         log("  DPI \(dpi): \(ok ? "ok" : "FAILED")")
     }
+    if let fi = d.feat[F_DPI], let r = request(d, feat: fi, fn: 2, [0]), r.count >= 3 {
+        let cur = Int(r[1]) << 8 | Int(r[2])
+        if cur > 0 { d.dpi = cur }
+    }
     if let t = config.smartShiftThreshold {
         var ok = false
         if let fi = d.feat[F_SMARTSHIFT_ENH] { ok = request(d, feat: fi, fn: 2, [0, t, 0]) != nil }
         else if let fi = d.feat[F_SMARTSHIFT] { ok = request(d, feat: fi, fn: 1, [0, t, 0]) != nil }
         log("  SmartShift threshold \(t): \(ok ? "ok" : "FAILED")")
     }
-    d.diverted = []; d.pressed = []; d.gestureDown = false; d.divertsApplied = false
+    d.diverted = []; d.pressed = []; d.episode = nil; d.divertsApplied = false
     syncDiverts(d)
+    recorder?.start(dpi: d.dpi)
 }
 
 func divertAll(_ d: Device) {
@@ -452,7 +527,7 @@ func divertAll(_ d: Device) {
 
 func undivertAll(_ d: Device) {
     for c in d.diverted { setDivert(d, c, on: false, rawXY: c == CID_GESTURE && config.gestureSwipes) }
-    d.diverted = []; d.pressed = []; d.gestureDown = false
+    d.diverted = []; d.pressed = []; d.episode = nil
 }
 
 func syncDiverts(_ d: Device) {
@@ -463,23 +538,358 @@ func syncDiverts(_ d: Device) {
     }
 }
 
-func buttonDown(_ d: Device, _ cid: UInt16) {
-    if cid == CID_GESTURE && config.gestureSwipes { d.gestureDown = true; d.gestureFired = false; d.gx = 0; d.gy = 0; return }
+enum Gesture: String, CaseIterable { case tap, left, right, up, down, nothing = "none" }
+
+struct Sample { let t: Double; let dx: Int; let dy: Int }
+
+struct Episode {
+    let id = UUID().uuidString.lowercased()
+    let wall = Date()
+    let pressedAt: Double
+    let sinceMove: Double
+    let dpi: Int
+    var samples: [Sample] = []
+    var duration: Double?
+}
+
+let timebase: mach_timebase_info_data_t = { var t = mach_timebase_info_data_t(); mach_timebase_info(&t); return t }()
+func machSeconds(_ t: UInt64) -> Double { Double(t) * Double(timebase.numer) / Double(timebase.denom) / 1e9 }
+func nowSeconds() -> Double { machSeconds(mach_absolute_time()) }
+
+func secondsSinceCursorMove(at t: Double) -> Double {
+    let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+    let ago = types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 3600
+    return min(max(0, ago - (nowSeconds() - t)), 3600)
+}
+
+func legacyDecide(_ e: Episode, _ n: Int, released: Bool) -> Gesture? {
+    let t = config.gestureThreshold
+    var gx = 0, gy = 0
+    for s in e.samples.prefix(n) { gx += s.dx; gy += s.dy }
+    if !released { return gy >= t && gy > abs(gx) ? .down : nil }
+    if abs(gx) < t && abs(gy) < t { return .tap }
+    if abs(gx) > abs(gy) { return gx > 0 ? .right : .left }
+    return gy < 0 ? .up : .down
+}
+
+func v2Settle(_ e: Episode) -> Double {
+    let p = config.gesture
+    return (e.sinceMove * 1000 < p.moveRecentMs ? p.settleAfterMoveMs : p.settleMs) / 1000
+}
+
+func v2Decide(_ e: Episode, _ n: Int, released: Bool) -> Gesture? {
+    let p = config.gesture
+    let countsPerMM = Double(e.dpi) / 25.4
+    let settle = v2Settle(e)
+    var gx = 0, gy = 0
+    for s in e.samples.prefix(n) where s.t >= settle { gx += s.dx; gy += s.dy }
+    let ax = Double(abs(gx)), ay = Double(abs(gy))
+    let major = max(ax, ay), minor = min(ax, ay)
+    let dir: Gesture = ax >= ay ? (gx > 0 ? .right : .left) : (gy > 0 ? .down : .up)
+    let swipe = major >= p.swipeMM * countsPerMM && major >= p.lockRatio * minor
+    if !released { return p.earlyFire && swipe ? dir : nil }
+    if swipe { return dir }
+    let r = (ax * ax + ay * ay).squareRoot()
+    if r < p.clickRadiusMM * countsPerMM && (e.duration ?? 0) * 1000 <= p.clickMaxMs { return .tap }
+    return Gesture.nothing
+}
+
+func decide(_ e: Episode, _ n: Int, released: Bool, _ kind: ClassifierKind) -> Gesture? {
+    switch kind {
+    case .legacy: return legacyDecide(e, n, released: released)
+    case .v2: return v2Decide(e, n, released: released)
+    }
+}
+
+func simulate(_ e: Episode, _ kind: ClassifierKind) -> (gesture: Gesture, earlyAt: Double?) {
+    for n in stride(from: 1, through: e.samples.count, by: 1) {
+        if let g = decide(e, n, released: false, kind) { return (g, e.samples[n - 1].t) }
+    }
+    return (decide(e, e.samples.count, released: true, kind) ?? .nothing, nil)
+}
+
+func action(for g: Gesture) -> Action {
+    switch g {
+    case .tap: return config.buttons[CID_GESTURE] ?? .missionControl
+    case .left: return .nextSpace
+    case .right: return .prevSpace
+    case .up: return .missionControl
+    case .down: return .appExpose
+    case .nothing: return .none
+    }
+}
+
+func fire(_ d: Device, _ g: Gesture, early: Bool) {
+    d.gestureFired = true
+    if verbose, let e = d.episode {
+        let sx = e.samples.reduce(0) { $0 + $1.dx }, sy = e.samples.reduce(0) { $0 + $1.dy }
+        log("gesture \(g.rawValue)\(early ? " (early)" : "") dx=\(sx) dy=\(sy) samples=\(e.samples.count) sinceMove=\(String(format: "%.3f", e.sinceMove))")
+    }
+    perform(action(for: g))
+}
+
+func buttonDown(_ d: Device, _ cid: UInt16, at t: Double) {
+    if cid == CID_GESTURE && config.gestureSwipes {
+        d.episode = Episode(pressedAt: t, sinceMove: secondsSinceCursorMove(at: t), dpi: d.dpi)
+        d.gestureFired = false
+        return
+    }
     if let a = config.buttons[cid] { perform(a) }
 }
 
-func buttonUp(_ d: Device, _ cid: UInt16) {
-    guard cid == CID_GESTURE, config.gestureSwipes, d.gestureDown else { return }
-    d.gestureDown = false
-    if d.gestureFired { return }
-    let t = config.gestureThreshold
-    if verbose { log("gesture dx=\(d.gx) dy=\(d.gy)") }
-    if abs(d.gx) < t && abs(d.gy) < t { perform(config.buttons[CID_GESTURE] ?? .missionControl) }
-    else if abs(d.gx) > abs(d.gy)     { perform(d.gx > 0 ? .prevSpace : .nextSpace) }
-    else                              { perform(d.gy < 0 ? .missionControl : .appExpose) }
+func buttonUp(_ d: Device, _ cid: UInt16, at t: Double) {
+    guard cid == CID_GESTURE, config.gestureSwipes, var e = d.episode else { return }
+    e.duration = max(0, t - e.pressedAt)
+    d.episode = e
+    if !d.gestureFired { fire(d, decide(e, e.samples.count, released: true, config.gesture.classifier) ?? .nothing, early: false) }
+    d.episode = nil
+    episodeFinished(e)
 }
 
-func handleReport(_ d: Device, _ r: [UInt8]) {
+func gestureMoved(_ d: Device, dx: Int, dy: Int, at t: Double) {
+    guard var e = d.episode else { return }
+    e.samples.append(Sample(t: max(0, t - e.pressedAt), dx: dx, dy: dy))
+    d.episode = e
+    if !d.gestureFired, let g = decide(e, e.samples.count, released: false, config.gesture.classifier) { fire(d, g, early: true) }
+}
+
+func round1(_ x: Double) -> Double { (x * 10).rounded() / 10 }
+func round3(_ x: Double) -> Double { (x * 1000).rounded() / 1000 }
+
+func appendJSONL(_ path: String, _ obj: [String: Any]) {
+    guard var data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return }
+    data.append(0x0A)
+    let fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+    guard fd >= 0 else { log("can't open \(path): \(String(cString: strerror(errno)))"); return }
+    defer { close(fd) }
+    let n = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+    if n != data.count { log("short write to \(path)") }
+}
+
+func episodeRecord(_ e: Episode, mode: String, label: Gesture?, step: String?) -> [String: Any] {
+    let lg = simulate(e, .legacy), vg = simulate(e, .v2)
+    let p = config.gesture
+    var o: [String: Any] = [
+        "v": 1, "id": e.id, "time": ISO8601DateFormatter().string(from: e.wall), "mode": mode,
+        "dpi": e.dpi, "sinceMove": round3(e.sinceMove), "duration": round3(e.duration ?? 0),
+        "classifier": p.classifier.rawValue, "legacy": lg.gesture.rawValue, "v2": vg.gesture.rawValue,
+        "v2SettleMs": round1(v2Settle(e) * 1000),
+        "params": [
+            "legacyThreshold": config.gestureThreshold, "clickRadiusMM": p.clickRadiusMM, "swipeMM": p.swipeMM,
+            "lockRatio": p.lockRatio, "clickMaxMs": p.clickMaxMs, "settleMs": p.settleMs,
+            "settleAfterMoveMs": p.settleAfterMoveMs, "moveRecentMs": p.moveRecentMs, "earlyFire": p.earlyFire,
+        ] as [String: Any],
+        "samples": e.samples.map { [round1($0.t * 1000), $0.dx, $0.dy] as [Any] },
+    ]
+    if let t = lg.earlyAt { o["legacyEarlyMs"] = round1(t * 1000) }
+    if let t = vg.earlyAt { o["v2EarlyMs"] = round1(t * 1000) }
+    if let label { o["label"] = label.rawValue }
+    if let step { o["step"] = step }
+    return o
+}
+
+func episodeFinished(_ e: Episode) {
+    if let recorder { recorder.episode(e); return }
+    if config.gesture.log { appendJSONL(gestureLogPath, episodeRecord(e, mode: "live", label: nil, step: nil)) }
+}
+
+func describe(_ g: Gesture) -> String {
+    switch g {
+    case .tap: return "TAP the gesture button, hand still"
+    case .left: return "HOLD the gesture button, slide LEFT, release"
+    case .right: return "HOLD the gesture button, slide RIGHT, release"
+    case .up: return "HOLD the gesture button, slide UP (away from you), release"
+    case .down: return "HOLD the gesture button, slide DOWN (toward you), release"
+    case .nothing: return "do nothing"
+    }
+}
+
+struct RecordStep { let id: String; let label: Gesture; let text: String }
+
+struct Scored { let step: String; let label: Gesture; let legacy: Gesture; let v2: Gesture; let gx: Int; let gy: Int; let dpi: Int }
+
+final class Recorder {
+    let plan: [RecordStep]
+    var index = 0
+    var pending: (episode: Episode, index: Int)?
+    var committed: [Scored] = []
+    var started = false
+
+    init(reps n: Int) {
+        var p: [RecordStep] = []
+        func block(_ id: String, _ g: Gesture, _ text: String, _ k: Int) {
+            for _ in 0..<k { p.append(RecordStep(id: id, label: g, text: text)) }
+        }
+        for g in [Gesture.tap, .left, .right, .up, .down] { block(g.rawValue, g, describe(g), n) }
+        block("move-tap", .tap, "MOVE the cursor somewhere, stop, and TAP the gesture button right away", n)
+        block("move-swipe", .left, "MOVE the cursor somewhere, stop, then right away HOLD and slide LEFT", (n + 1) / 2)
+        block("move-swipe", .right, "MOVE the cursor somewhere, stop, then right away HOLD and slide RIGHT", (n + 1) / 2)
+        var mixed: [RecordStep] = []
+        for g in [Gesture.tap, .left, .right, .up, .down] {
+            for _ in 0..<max(1, (2 * n) / 5) { mixed.append(RecordStep(id: "mixed", label: g, text: "MIXED: " + describe(g))) }
+        }
+        p += mixed.shuffled()
+        block("cal50", .right, "CALIBRATION: HOLD, slide RIGHT exactly 50 mm along a ruler, release", 3)
+        plan = p
+    }
+
+    func start(dpi: Int) {
+        guard !started else { return }
+        started = true
+        print("""
+
+        mxd gesture recorder: dry run, no actions fire. \(plan.count) gestures, DPI \(dpi).
+        Saving to \(gestureLogPath)
+        Commands (type, then Enter): u = undo last, s = skip this block, q = save and quit.
+        Fumbled one? Type u and redo it. Gesture naturally, the way you would while working.
+        """)
+        prompt()
+    }
+
+    func prompt() {
+        guard index < plan.count else { finish(); return }
+        let s = plan[index]
+        if index == 0 || plan[index - 1].id != s.id { print("\n== \(s.id) ==") }
+        print("[\(index + 1)/\(plan.count)] \(s.text)")
+    }
+
+    func episode(_ e: Episode) {
+        guard started, index < plan.count else { return }
+        commitPending()
+        let s = plan[index]
+        pending = (e, index)
+        let lg = simulate(e, .legacy).gesture, vg = simulate(e, .v2).gesture
+        let gx = e.samples.reduce(0) { $0 + $1.dx }, gy = e.samples.reduce(0) { $0 + $1.dy }
+        let cpm = Double(e.dpi) / 25.4
+        func mark(_ g: Gesture) -> String { "\(g.rawValue) \(g == s.label ? "ok" : "WRONG")" }
+        var line = String(format: "   legacy: %@   v2: %@   moved (%+.1f, %+.1f) mm  %.0f ms  cursor idle %.2f s before",
+                          mark(lg), mark(vg), Double(gx) / cpm, Double(gy) / cpm, (e.duration ?? 0) * 1000, e.sinceMove)
+        if s.id == "cal50" { line += String(format: "\n   calibration: %d counts over 50 mm = %.1f counts/mm (expected %.1f at %d DPI)", gx, Double(gx) / 50, cpm, e.dpi) }
+        print(line)
+        index += 1
+        prompt()
+    }
+
+    func command(_ raw: String) {
+        switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "": return
+        case "u":
+            guard let p = pending else { print("   nothing to undo"); return }
+            pending = nil; index = p.index
+            print("   undone")
+            prompt()
+        case "s":
+            guard index < plan.count else { return }
+            let id = plan[index].id
+            while index < plan.count && plan[index].id == id { index += 1 }
+            prompt()
+        case "q":
+            finish()
+        default:
+            print("   u = undo last, s = skip this block, q = save and quit")
+        }
+    }
+
+    func commitPending() {
+        guard let p = pending else { return }
+        pending = nil
+        let s = plan[p.index], e = p.episode
+        appendJSONL(gestureLogPath, episodeRecord(e, mode: "record", label: s.label, step: s.id))
+        committed.append(Scored(step: s.id, label: s.label, legacy: simulate(e, .legacy).gesture, v2: simulate(e, .v2).gesture,
+                                gx: e.samples.reduce(0) { $0 + $1.dx }, gy: e.samples.reduce(0) { $0 + $1.dy }, dpi: e.dpi))
+    }
+
+    func finish() {
+        commitPending()
+        print("\nsaved \(committed.count) gestures to \(gestureLogPath)")
+        var order: [String] = []
+        for r in committed where !order.contains(r.step) { order.append(r.step) }
+        if !order.isEmpty {
+            print("step         n   legacy    v2")
+            for st in order + ["total"] {
+                let rs = st == "total" ? committed : committed.filter { $0.step == st }
+                let l = rs.filter { $0.legacy == $0.label }.count, v = rs.filter { $0.v2 == $0.label }.count
+                print(st.padding(toLength: 10, withPad: " ", startingAt: 0) + String(format: " %3d  %3d/%-3d  %3d/%-3d", rs.count, l, rs.count, v, rs.count))
+            }
+        }
+        let cal = committed.filter { $0.step == "cal50" }
+        if let first = cal.first {
+            let mean = Double(cal.reduce(0) { $0 + $1.gx }) / Double(cal.count) / 50
+            print(String(format: "calibration: %.1f counts/mm measured, %.1f expected at %d DPI", mean, Double(first.dpi) / 25.4, first.dpi))
+        }
+        devices.values.forEach(undivertAll)
+        exit(0)
+    }
+}
+
+func agentRunning() -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    p.arguments = ["print", "gui/\(getuid())/dev.yigid.mxd"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return false }
+    let out = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return p.terminationStatus == 0 && String(decoding: out, as: UTF8.self).contains("state = running")
+}
+
+func runLabeler() -> Never {
+    func readJSONL(_ path: String) -> [[String: Any]] {
+        guard let s = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+        return s.split(separator: "\n").compactMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+        }
+    }
+    let live = readJSONL(gestureLogPath).filter { $0["mode"] as? String == "live" }
+    guard !live.isEmpty else {
+        print("no live gestures in \(gestureLogPath). Set \"gesture\": {\"log\": true} in ~/.config/mxd and restart mxd.")
+        exit(1)
+    }
+    var labels: [String: String] = [:]
+    for l in readJSONL(gestureLabelPath) { if let id = l["id"] as? String, let g = l["label"] as? String { labels[id] = g } }
+    let recent = Array(live.suffix(15))
+    let iso = ISO8601DateFormatter(), clock = DateFormatter()
+    clock.dateFormat = "HH:mm:ss"
+    func list() {
+        print(" #  time      fired   legacy  v2      moved mm        ms   label")
+        for (i, o) in recent.enumerated() {
+            let dpi = (o["dpi"] as? Double) ?? 1000
+            let samples = (o["samples"] as? [[Double]]) ?? []
+            let gx = samples.reduce(0) { $0 + ($1.count > 1 ? $1[1] : 0) }, gy = samples.reduce(0) { $0 + ($1.count > 2 ? $1[2] : 0) }
+            let cpm = dpi / 25.4
+            let time = (o["time"] as? String).flatMap { iso.date(from: $0) }.map { clock.string(from: $0) } ?? "?"
+            let active = (o["classifier"] as? String) ?? "legacy"
+            func col(_ s: String) -> String { s.padding(toLength: 7, withPad: " ", startingAt: 0) }
+            let id = o["id"] as? String ?? ""
+            print(String(format: "%2d  ", recent.count - i) + time + "  " + col(o[active] as? String ?? "?") + " " +
+                  col(o["legacy"] as? String ?? "?") + " " + col(o["v2"] as? String ?? "?") + " " +
+                  String(format: "(%+6.1f,%+6.1f) %5.0f   ", gx / cpm, gy / cpm, ((o["duration"] as? Double) ?? 0) * 1000) +
+                  (labels[id] ?? "-"))
+        }
+    }
+    list()
+    let valid = Gesture.allCases.map(\.rawValue)
+    print("\nlabel what you EXPECTED: <#> <\(valid.joined(separator: "|"))>   (1 = most recent; l = list, q = quit)")
+    while true {
+        print("label> ", terminator: ""); fflush(stdout)
+        guard let line = readLine() else { break }
+        let parts = line.split(separator: " ").map(String.init)
+        if parts == ["q"] { break }
+        if parts == ["l"] { list(); continue }
+        guard parts.count == 2, let n = Int(parts[0]), n >= 1, n <= recent.count, valid.contains(parts[1]),
+              let id = recent[recent.count - n]["id"] as? String else {
+            print("   usage: <#> <\(valid.joined(separator: "|"))>"); continue
+        }
+        appendJSONL(gestureLabelPath, ["id": id, "label": parts[1], "time": iso.string(from: Date())])
+        labels[id] = parts[1]
+        print("   #\(n) labeled \(parts[1])")
+    }
+    exit(0)
+}
+
+func handleReport(_ d: Device, _ r: [UInt8], at t: Double) {
     if r[0] == REPORT_SHORT && r[2] == 0x41 && r[1] != 0xFF {
         if r[1] == d.devIdx && (r[4] & 0x40) == 0 {
             log("device \(r[1]) (re)connected → re-applying")
@@ -505,27 +915,44 @@ func handleReport(_ d: Device, _ r: [UInt8]) {
         }
         let down = now.subtracting(d.pressed), up = d.pressed.subtracting(now)
         d.pressed = now
-        down.forEach { buttonDown(d, $0) }
-        up.forEach { buttonUp(d, $0) }
+        down.forEach { buttonDown(d, $0, at: t) }
+        up.forEach { buttonUp(d, $0, at: t) }
     case 1:
-        guard d.gestureDown else { return }
-        d.gx += Int(Int16(bitPattern: UInt16(r[4]) << 8 | UInt16(r[5])))
-        d.gy += Int(Int16(bitPattern: UInt16(r[6]) << 8 | UInt16(r[7])))
-        if !d.gestureFired && d.gy >= config.gestureThreshold && d.gy > abs(d.gx) { d.gestureFired = true; perform(.appExpose) }
+        gestureMoved(d, dx: Int(Int16(bitPattern: UInt16(r[4]) << 8 | UInt16(r[5]))),
+                     dy: Int(Int16(bitPattern: UInt16(r[6]) << 8 | UInt16(r[7]))), at: t)
     default: break
     }
 }
 
-let inputCB: IOHIDReportCallback = { ctx, _, _, _, _, report, len in
+let inputCB: IOHIDReportWithTimeStampCallback = { ctx, _, _, _, _, report, len, stamp in
     guard let ctx else { return }
     let d = Unmanaged<Device>.fromOpaque(ctx).takeUnretainedValue()
     let r = Array(UnsafeBufferPointer(start: report, count: len))
     guard r.count >= 7, r[0] == REPORT_SHORT || r[0] == REPORT_LONG else { return }
     if verbose { log("<- \(hex(r))") }
-    handleReport(d, r)
+    let now = nowSeconds(), at = machSeconds(stamp)
+    handleReport(d, r, at: stamp > 0 && at <= now && now - at < 5 ? at : now)
 }
 
-if !probeOnly {
+if labelMode { runLabeler() }
+if recordMode && agentRunning() {
+    log("record: the mxd agent is running and would act on the same presses. Use `make record`, or stop it first:")
+    log("  launchctl bootout gui/\(getuid())/dev.yigid.mxd")
+    exit(1)
+}
+if let recorder {
+    FileHandle.standardInput.readabilityHandler = { h in
+        let data = h.availableData
+        if data.isEmpty { h.readabilityHandler = nil; return }
+        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        DispatchQueue.main.async { lines.forEach(recorder.command) }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+        if !recorder.started { log("record: no HID++ mouse configured yet; is the mouse awake, and is another mxd running?") }
+    }
+}
+
+if !probeOnly && !recordMode {
     let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
     if !AXIsProcessTrustedWithOptions(opts) {
         log("warning: no Accessibility permission — key events and smooth scrolling won't work until granted + restart")
@@ -546,7 +973,7 @@ IOHIDManagerRegisterDeviceMatchingCallback(mgr, { _, _, _, dev in
     let pid = IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? Int ?? 0
     let name = IOHIDDeviceGetProperty(dev, kIOHIDProductKey as CFString) as? String ?? "?"
     log(String(format: "matched HID interface: %@ (pid 0x%04X)", name, pid))
-    IOHIDDeviceRegisterInputReportCallback(dev, d.buf, 64, inputCB, Unmanaged.passUnretained(d).toOpaque())
+    IOHIDDeviceRegisterInputReportWithTimeStampCallback(dev, d.buf, 64, inputCB, Unmanaged.passUnretained(d).toOpaque())
     DispatchQueue.main.async { configure(d) }
 }, nil)
 
@@ -630,15 +1057,18 @@ let permissionObserver = DistributedNotificationCenter.default().addObserver(
 signal(SIGINT, SIG_IGN); signal(SIGTERM, SIG_IGN)
 let sigSources = [SIGINT, SIGTERM].map { s -> DispatchSourceSignal in
     let src = DispatchSource.makeSignalSource(signal: s, queue: .main)
-    src.setEventHandler { devices.values.forEach(undivertAll); exit(0) }
+    src.setEventHandler {
+        if let recorder { recorder.finish() }
+        devices.values.forEach(undivertAll); exit(0)
+    }
     src.resume()
     return src
 }
 
-if !probeOnly {
+if !probeOnly && !recordMode {
     frontmostIgnored = isIgnored(NSWorkspace.shared.frontmostApplication)
 }
-let frontmostObserver = probeOnly ? nil : NSWorkspace.shared.notificationCenter.addObserver(
+let frontmostObserver = probeOnly || recordMode ? nil : NSWorkspace.shared.notificationCenter.addObserver(
     forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { n in
     let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
     let ign = isIgnored(app)
