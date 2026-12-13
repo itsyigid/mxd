@@ -7,7 +7,7 @@ ICONSET = $(BUILD_DIR)/mxd.iconset
 INSTALLED_BUNDLE = $(HOME)/Applications/mxd.app
 LAUNCH_AGENT = $(HOME)/Library/LaunchAgents/$(LABEL).plist
 
-.PHONY: app icon install uninstall clean
+.PHONY: app icon install uninstall clean record start
 
 app:
 	mkdir -p $(BUILD_DIR)
@@ -41,6 +41,15 @@ install: app
 	ditto $(BUNDLE) $(INSTALLED_BUNDLE)
 	rm -rf $(BUNDLE)
 	sed "s|__HOME__|$(HOME)|g" $(LABEL).plist > $(LAUNCH_AGENT)
+	launchctl bootstrap gui/$$(id -u) $(LAUNCH_AGENT)
+
+record:
+	-launchctl bootout gui/$$(id -u)/$(LABEL)
+	@for attempt in $$(seq 50); do launchctl print gui/$$(id -u)/$(LABEL) >/dev/null 2>&1 || break; sleep 0.2; done
+	-"$(INSTALLED_BUNDLE)/Contents/MacOS/mxd" --record $(if $(REPS),--reps $(REPS))
+	launchctl bootstrap gui/$$(id -u) $(LAUNCH_AGENT)
+
+start:
 	launchctl bootstrap gui/$$(id -u) $(LAUNCH_AGENT)
 
 uninstall:
